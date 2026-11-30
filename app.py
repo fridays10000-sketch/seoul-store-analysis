@@ -1,8 +1,11 @@
 import os
 import requests
+import re
+from urllib.parse import unquote
+from pathlib import Path
 # ============================================================
 # 서울시 3대 업종 상권분석 스트림릿 웹앱
-# (403 에러 없는 Plotly open-street-map 완벽 적용 버전)
+# 배포용: 비밀값을 노출하지 않는 API 오류 안내
 # ============================================================
 import pandas as pd
 import plotly.express as px
@@ -18,8 +21,8 @@ GRAY = "#c9cdd3"
 
 @st.cache_data
 def load_data():
-    store = pd.read_csv("store.csv.gz", encoding="utf-8-sig", low_memory=False)
-    rank = pd.read_csv("서울시_업종별_자치구_분석.csv", encoding="utf-8-sig")
+    store = pd.read_csv(Path(__file__).parent / "store.csv.gz", encoding="utf-8-sig", low_memory=False)
+    rank = pd.read_csv(Path(__file__).parent / "서울시_업종별_자치구_분석.csv", encoding="utf-8-sig")
     return store, rank
 
 try:
@@ -105,12 +108,12 @@ else:
     if len(m) > 5000:
         m = m.sample(5000, random_state=42)
 
-    fig_map = px.scatter_mapbox(m, lat="위도", lon="경도",
+    fig_map = px.scatter_map(m, lat="위도", lon="경도",
                                  hover_name="상호명",
                                  hover_data={"시군구명": True, "행정동명": True, "위도": False, "경도": False},
                                  zoom=10, height=600, opacity=0.6)
     fig_map.update_traces(marker=dict(color=COLOR[biz], size=6))
-    fig_map.update_layout(mapbox_style="open-street-map",
+    fig_map.update_layout(map_style="open-street-map",
                           margin=dict(l=0, r=0, t=0, b=0))
 
     st.plotly_chart(fig_map, use_container_width=True)
@@ -152,47 +155,130 @@ def matches_industry(store, industry):
     return False
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_matching_stores(district_code, industry):
-    matches = []
-    page_number = 1
-    page_size = 1000
+class StoreAPIError(Exception):
+    """Only safe, predefined messages may be displayed to visitors."""
 
-    while True:
-        response = requests.get(
-            API_URL,
-            params={
-                "serviceKey": os.environ["DATA_GO_KR_KEY"].strip(),
-                "divId": "signguCd",
-                "key": district_code,
-                "pageNo": page_number,
-                "numOfRows": page_size,
-                "type": "json",
-            },
-            timeout=15,
+
+def get_api_key():
+    # Root secrets work both in Community Cloud and local Streamlit.
+    try:
+        value = st.secrets.get("DATA_GO_KR_KEY", "")
+    except (FileNotFoundError, KeyError):
+        value = ""
+    key = str(value or os.environ.get("DATA_GO_KR_KEY", "")).strip()
+    # requests encodes params itself: decode an already encoded key once.
+    if re.search(r"%[0-9a-fA-F]{2}", key):
+        key = unquote(key)
+    return key
+
+
+def api_failure(response):
+    # Inspect locally, but never display the body, URL, request, or key.
+    text = response.text[:20000].lower()
+    status = response.status_code
+    if any(token in text for token in (
+        "service_key_is_not_registered", "service key is not registered",
+        "service_key_is_null", "service_key_is_not_valid",
+        "invalid service key", "invalid_service_key", "unauthorized"
+    )):
+        reason = "인증키가 없거나 유효하지 않다는 응답입니다. Secrets의 키를 확인해 주세요."
+    elif any(token in text for token in (
+        "service_access_denied", "access_denied_error", "no application",
+        "not registered service"
+    )):
+        reason = "서비스 사용 권한이 거절됐습니다. 이 API의 활용신청 승인 상태를 확인해 주세요."
+    elif any(token in text for token in (
+        "limited_number", "quota", "rate limit", "too many requests"
+    )) or status == 429:
+        reason = "호출 한도를 초과했습니다. 사용량과 한도 초기화 시점을 확인해 주세요."
+    elif "deadline_has_expired" in text:
+        reason = "API 사용 기간이 만료됐습니다. 활용신청 기간을 확인해 주세요."
+    elif status == 403:
+        reason = (
+            "API 서버가 접근을 거절했습니다. 이 응답만으로 인증 문제와 서버 접근 차단을 "
+            "구분할 수 없습니다. 같은 키로 코랩에서도 조회되는지 비교해 주세요. "
+            "코랩에서만 성공하면 배포 서버의 접근 제한 여부를 제공기관에 확인해야 합니다."
         )
-        response.raise_for_status()
-        data = response.json()
+    elif status >= 500:
+        reason = "제공기관 서버에서 오류가 발생했습니다. 잠시 뒤 다시 시도해 주세요."
+    else:
+        reason = "정상적인 API 응답을 받지 못했습니다."
+    return StoreAPIError(f"HTTP {status} · {reason}")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_matching_stores(district_code, industry, _api_key):
+    matches = []
+    page_size = 1000
+    # Bound the work performed by one click.
+    for page_number in range(1, 51):
+        try:
+            response = requests.get(
+                API_URL,
+                params={
+                    "serviceKey": _api_key,
+                    "divId": "signguCd",
+                    "key": district_code,
+                    "pageNo": page_number,
+                    "numOfRows": page_size,
+                    "type": "json",
+                },
+                timeout=(10, 25),
+                allow_redirects=False,
+            )
+        except requests.Timeout:
+            raise StoreAPIError("API 응답 시간이 초과됐습니다. 잠시 뒤 다시 시도해 주세요.") from None
+        except requests.RequestException:
+            raise StoreAPIError("API 서버에 연결하지 못했습니다. 잠시 뒤 다시 시도해 주세요.") from None
+
+        if response.status_code != 200:
+            raise api_failure(response)
+        try:
+            data = response.json()
+        except ValueError:
+            raise api_failure(response) from None
+
+        if not isinstance(data, dict):
+            raise StoreAPIError("예상과 다른 API 응답 형식입니다.")
+        header = data.get("header") or {}
+        code = str(header.get("resultCode", ""))
+        if code not in ("00", "0", "0000"):
+            # Recognized codes only: do not echo arbitrary server fields.
+            explanations = {
+                "20": "요청에 인증키가 포함되지 않았습니다.",
+                "21": "서비스 접근이 거절됐습니다. 활용신청 상태를 확인해 주세요.",
+                "22": "API 호출 한도를 초과했습니다.",
+                "30": "등록되지 않은 인증키입니다.",
+                "31": "API 사용 기간이 만료됐습니다.",
+                "32": "허용되지 않은 호출 IP입니다. 제공기관에 접근 정책을 확인해 주세요.",
+            }
+            raise StoreAPIError(explanations.get(code, str(api_failure(response))))
+
         body = data.get("body")
-
-        if str(data.get("header", {}).get("resultCode")) != "00" or not isinstance(body, dict):
-            raise ValueError("API 응답 오류")
-
+        if not isinstance(body, dict):
+            raise StoreAPIError("API 응답에 점포 데이터가 없습니다.")
         items = body.get("items") or []
-        for store in items:
-            if (
-                str(store.get("signguCd")) == district_code
-                and matches_industry(store, industry)
+        if isinstance(items, dict):
+            items = items.get("item") or []
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            raise StoreAPIError("API 점포 목록의 형식이 변경됐습니다.")
+        for item in items:
+            if isinstance(item, dict) and (
+                str(item.get("signguCd")) == district_code
+                and matches_industry(item, industry)
             ):
-                matches.append(store)
-                if len(matches) == 20:
+                matches.append(item)
+                if len(matches) >= 20:
                     return matches
-
-        total = int(body.get("totalCount") or 0)
+        try:
+            total = int(body.get("totalCount") or 0)
+        except (TypeError, ValueError):
+            raise StoreAPIError("API의 전체 점포 수 형식이 올바르지 않습니다.") from None
         if not items or page_number * page_size >= total:
             return matches
-
-        page_number += 1
+    raise StoreAPIError("조회 범위를 초과했습니다. 잠시 뒤 다시 시도해 주세요.")
 
 
 if page in BIZ:
@@ -206,19 +292,20 @@ if page in BIZ:
         key=f"api_district_{page}",
     )
 
+    api_key = get_api_key()
     if st.button("점포 조회", key=f"api_search_{page}"):
         district_code = DISTRICT_CODES.get(district)
 
         if not district_code:
             st.error("이 자치구의 조회 코드가 등록되어 있지 않아요.")
-        elif not os.environ.get("DATA_GO_KR_KEY", "").strip():
-            st.error("코랩에서 인증키 불러오기 셀을 실행해 주세요.")
+        elif not api_key:
+            st.error("앱 Settings → Secrets에 DATA_GO_KR_KEY를 등록해 주세요.")
         else:
             try:
                 with st.spinner(f"{district}의 {page} 점포를 찾는 중…"):
-                    stores = fetch_matching_stores(district_code, page)
-            except (requests.RequestException, ValueError) as e:
-                st.error(f"API 조회 실패 · 오류 종류: {type(e).__name__} · HTTP 상태: {getattr(getattr(e, 'response', None), 'status_code', '없음')}")
+                    stores = fetch_matching_stores(district_code, page, api_key)
+            except StoreAPIError as e:
+                st.error(str(e))
             else:
                 if stores:
                     columns = {
