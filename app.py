@@ -217,8 +217,17 @@ if page in BIZ:
             try:
                 with st.spinner(f"{district}의 {page} 점포를 찾는 중…"):
                     stores = fetch_matching_stores(district_code, page)
-            except (requests.RequestException, ValueError):
-                st.error("API 점포 조회에 실패했어요. 잠시 후 다시 시도해 주세요.")
+            except (requests.RequestException, ValueError) as e:
+    response = getattr(e, "response", None)
+    status = (
+        response.status_code
+        if response is not None
+        else "없음"
+    )
+    st.error(
+        f"API 조회 실패 · 오류 종류: {type(e).__name__}"
+        f" · HTTP 상태: {status}"
+    )
             else:
                 if stores:
                     columns = {
